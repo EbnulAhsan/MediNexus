@@ -14,6 +14,7 @@ import { AuthRoutes } from "./app/module/auth/auth.route";
 import z, { email } from "zod";
 import { RedisSentinel } from "redis";
 import { redisClient } from "./app/lib/redis";
+import crypto from "crypto"
 
 const app: Application = express();
 
@@ -38,12 +39,18 @@ app.use("/api/v1/auth", AuthRoutes);
 app.get("/test", async (req: Request, res: Response, next: NextFunction) => {
 
 	try {
-		await redisClient.set("forgot-password-otp:patient1@gmail.com", "123456", {
-			expiration: {
-				type: "EX",
-				value: 5 * 60,
-			}
-		})
+
+		// random number otp generate for 6 degit number  ---
+
+		const otp = crypto.randomInt(100000 , 1000000 )
+
+
+		// await redisClient.set("forgot-password-otp:patient1@gmail.com", "123456", {
+		// 	expiration: {
+		// 		type: "EX",
+		// 		value: 5 * 60,
+		// 	}
+		// })
 
 
 
@@ -51,7 +58,7 @@ app.get("/test", async (req: Request, res: Response, next: NextFunction) => {
 		res.status(httpStatus.OK).json({
 			success: true,
 			message: "Welcome to MediNexus Healthcare System Backend",
-			data: null
+			data: otp
 		});
 	} catch (error) {
 		console.log(error)
