@@ -9,10 +9,12 @@ import config from "../../config";
 import { prisma } from "../../lib/prisma";
 import { jwtUtils } from "../../utils/jwt";
 import type {
+	IForgotPasswordPayload,
 	IGoogleLoginPayload,
 	ILoginUserPayload,
 	IRegisterPatientPayload,
 	IRequestUser,
+	IResetPasswordPayload,
 } from "./auth.interface";
 import type { TokenPayload } from "google-auth-library";
 import { googleClient } from "../../lib/googleAuth";
@@ -346,12 +348,42 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 	};
 };
 
-const forgotPassword = (payload: any) => {
+const forgotPassword = async (payload: IForgotPasswordPayload) => {
+
+	const { email } = payload
+
+	const isUserExist = await prisma.user.findUnique({
+		where: {
+			email
+		}
+	})
+
+	if (!isUserExist) {
+		throw new Error(" user does not exist ")
+	}
+
+	if (isUserExist.status === "BLOCKED") {
+		throw new Error(" user is blocked ")
+	}
+
+	if (isUserExist.isDeleted || isUserExist.status === "DELETED") {
+		throw new Error("user is Deleted  ")
+	}
+
+	// if (isUserExist.authProvider !== "CREDENTIAL") {
+	// 	throw new Error (" user has account with google ")
+	// }
+
+	if (isUserExist.googleId && isUserExist.authProvider === "GOOGLE") {
+		throw new Error(" user has account with google ")
+	}
+
+
 
 }
 
 
-const resetPassword = (payload: any) => {
+const resetPassword = (payload: IResetPasswordPayload) => {
 
 }
 
