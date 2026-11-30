@@ -66,6 +66,10 @@ export const auth = (...requiredRoles: Role[]) => {
 			throw new Error("Your account has been blocked. Please contact support.");
 		}
 
+		if (user.isDeleted || user.status === "DELETED") {
+			throw new Error("Your account has been deleted.");
+		}
+
 		req.user = {
 			email,
 			name,

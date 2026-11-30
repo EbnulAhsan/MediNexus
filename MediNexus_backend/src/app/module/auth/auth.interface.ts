@@ -9,9 +9,9 @@ export interface IRegisterPatientPayload {
 	name: string;
 	email: string;
 	password: string;
-	patient: {
+	patient?: {
 		contactNumber?: string;
-	}
+	};
 }
 
 export interface IRequestUser {
@@ -28,13 +28,13 @@ export interface IGoogleLoginPayload {
 // for forgot-password ----
 
 export interface IForgotPasswordPayload {
-	email: string
+	email: string;
 }
 
-// for reset-password ---- 
+// for reset-password ----
 
 export interface IResetPasswordPayload {
-	email: string,
-	newPassword: string,
-	otp: string
+	email: string;
+	newPassword: string;
+	otp: string;
 }

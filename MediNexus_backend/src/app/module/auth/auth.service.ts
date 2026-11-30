@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import type { TokenPayload } from "google-auth-library";
 import type { JwtPayload, SignOptions } from "jsonwebtoken";
 import {
 	AuthProvider,
@@ -6,8 +8,11 @@ import {
 	UserStatus,
 } from "../../../generated/prisma/enums";
 import config from "../../config";
+import { googleClient } from "../../lib/googleAuth";
 import { prisma } from "../../lib/prisma";
+import { redisClient } from "../../lib/redis";
 import { jwtUtils } from "../../utils/jwt";
+import { isOtpDeliveryAvailable, sendPasswordResetOtp } from "../../utils/otp";
 import type {
 	IForgotPasswordPayload,
 	IGoogleLoginPayload,
@@ -16,17 +21,66 @@ import type {
 	IRequestUser,
 	IResetPasswordPayload,
 } from "./auth.interface";
-import type { TokenPayload } from "google-auth-library";
-import { googleClient } from "../../lib/googleAuth";
+
+const OTP_TTL_SECONDS = 5 * 60;
+const OTP_COOLDOWN_SECONDS = 60;
+const OTP_MAX_ATTEMPTS = 5;
+
+const otpKey = (email: string) => `forgot-password-otp:${email}`;
+const otpAttemptsKey = (email: string) => `forgot-password-attempts:${email}`;
+const otpCooldownKey = (email: string) => `forgot-password-cooldown:${email}`;
+const passwordChangedKey = (userId: string) => `password-changed-at:${userId}`;
+
+const normalizeEmail = (email: string) => email.trim().toLowerCase();
+
+const hashPassword = (password: string) =>
+	bcrypt.hash(password, Number(config.bcrypt_salt_rounds) || 10);
+
+const assertUserCanAccess = (user: {
+	status: UserStatus;
+	isDeleted: boolean;
+}) => {
+	if (user.status === UserStatus.BLOCKED) {
+		throw new Error("User is blocked");
+	}
+
+	if (user.isDeleted || user.status === UserStatus.DELETED) {
+		throw new Error("User is deleted");
+	}
+};
+
+const createAuthTokens = (user: {
+	id: string;
+	name: string;
+	email: string;
+	role: Role;
+}) => {
+	const jwtPayload = {
+		userId: user.id,
+		name: user.name,
+		email: user.email,
+		role: user.role,
+	};
+
+	const accessToken = jwtUtils.createToken(
+		jwtPayload,
+		config.jwt_access_secret,
+		config.jwt_access_expires_in as SignOptions,
+	);
+
+	const refreshToken = jwtUtils.createToken(
+		jwtPayload,
+		config.jwt_refresh_secret,
+		config.jwt_refresh_expires_in as SignOptions,
+	);
+
+	return { accessToken, refreshToken };
+};
 
 const registerPatient = async (payload: IRegisterPatientPayload) => {
+	// the request body is validated with zod in the route
 	const { name, password } = payload;
-
-	// using zod for data validation
-
-
-
-	const email = payload.email.trim().toLowerCase();
+	const email = normalizeEmail(payload.email);
 
 	const isUserExists = await prisma.user.findUnique({
 		where: { email },
@@ -36,7 +90,7 @@ const registerPatient = async (payload: IRegisterPatientPayload) => {
 		throw new Error("User with this email already exists");
 	}
 
-	const hashedPassword = await bcrypt.hash(password, 8);
+	const hashedPassword = await hashPassword(password);
 
 	const createdUser = await prisma.user.create({
 		data: {
@@ -47,7 +101,11 @@ const registerPatient = async (payload: IRegisterPatientPayload) => {
 			status: UserStatus.ACTIVE,
 			emailVerified: false,
 			patient: {
-				create: { name, email },
+				create: {
+					name,
+					email,
+					contactNumber: payload.patient?.contactNumber,
+				},
 			},
 		},
 		omit: { password: true },
@@ -55,88 +113,30 @@ const registerPatient = async (payload: IRegisterPatientPayload) => {
 	});
 
 	const { patient, ...user } = createdUser;
-	const jwtPayload = {
-		userId: user.id,
-		name: user.name,
-		email: user.email,
-		role: user.role,
-	};
-
-	const accessToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_access_secret,
-		config.jwt_access_expires_in as SignOptions,
-	);
-
-	const refreshToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_refresh_secret,
-		config.jwt_refresh_expires_in as SignOptions,
-	);
 
 	return {
 		user,
 		patient,
-		accessToken,
-		refreshToken,
+		...createAuthTokens(user),
 	};
 };
 
 const loginUser = async (payload: ILoginUserPayload) => {
 	const { password } = payload;
-	const email = payload.email.trim().toLowerCase();
+	const email = normalizeEmail(payload.email);
 
 	const user = await prisma.user.findUnique({
 		where: { email },
 	});
 
-	if (!user) {
-		throw new Error("User not found");
+	// same message for every credential failure, so accounts can't be probed
+	if (!user?.password || !(await bcrypt.compare(password, user.password))) {
+		throw new Error("Invalid email or password");
 	}
 
-	if (user.status === UserStatus.BLOCKED) {
-		throw new Error("User is blocked");
-	}
+	assertUserCanAccess(user);
 
-	if (user.isDeleted || user.status === UserStatus.DELETED) {
-		throw new Error("User is deleted");
-	}
-
-	if (user.googleId || !user.password) {
-		throw new Error(
-			"This account is registered with Google. Please login with Google",
-		);
-	}
-
-	const isPasswordMatched = await bcrypt.compare(password, user.password);
-
-	if (!isPasswordMatched) {
-		throw new Error("Invalid credentials");
-	}
-
-	const jwtPayload = {
-		userId: user.id,
-		name: user.name,
-		email: user.email,
-		role: user.role,
-	};
-
-	const accessToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_access_secret,
-		config.jwt_access_expires_in as SignOptions,
-	);
-
-	const refreshToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_refresh_secret,
-		config.jwt_refresh_expires_in as SignOptions,
-	);
-
-	return {
-		accessToken,
-		refreshToken,
-	};
+	return createAuthTokens(user);
 };
 
 const getMe = async (user: IRequestUser) => {
@@ -155,6 +155,8 @@ const getMe = async (user: IRequestUser) => {
 	if (!isUserExists) {
 		throw new Error("User not found");
 	}
+
+	assertUserCanAccess(isUserExists);
 
 	return isUserExists;
 };
@@ -183,44 +185,24 @@ const refreshToken = async (token: string) => {
 		throw new Error("User is inactive or not found");
 	}
 
-	const jwtPayload = {
-		userId: user.id,
-		name: user.name,
-		email: user.email,
-		role: user.role,
-	};
+	// refresh tokens issued before a password reset are no longer accepted
+	const passwordChangedAt = await redisClient.get(passwordChangedKey(user.id));
 
-	const accessToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_access_secret,
-		config.jwt_access_expires_in as SignOptions,
-	);
+	if (passwordChangedAt && (data.iat ?? 0) < Number(passwordChangedAt)) {
+		throw new Error("Session expired. Please log in again");
+	}
 
-	const refreshToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_refresh_secret,
-		config.jwt_refresh_expires_in as SignOptions,
-	);
-
-	return {
-		accessToken,
-		refreshToken,
-	};
+	return createAuthTokens(user);
 };
 
 // google login--
 const googleLogin = async (payload: IGoogleLoginPayload) => {
-	// const googleClient = new OAuth2Client({
-	// 	client_id: config.google_client_id
-	// })
+	// without a client id the token audience would not be checked
+	if (!config.google_client_id) {
+		throw new Error("Google login is not configured");
+	}
 
-	// const result = await googleClient.verifyIdToken({
-	// 	idToken: payload.idToken
-	// })
-
-	// const googleInfo = result.getPayload()
-
-	let googleIdTokenPayload: TokenPayload | null | undefined = null;
+	let googleIdTokenPayload: TokenPayload | undefined;
 
 	try {
 		const ticket = await googleClient.verifyIdToken({
@@ -243,157 +225,159 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 		throw new Error("Google Email not found");
 	}
 
+	if (!googleIdTokenPayload.email_verified) {
+		throw new Error("Google email is not verified");
+	}
+
 	if (!googleIdTokenPayload.name) {
 		throw new Error("Google user name not found");
 	}
 
-	const ifPatientExistWithGoogleAuth = await prisma.user.findUnique({
-		where: {
-			email: googleIdTokenPayload.email,
-			role: Role.PATIENT,
-			googleId: googleIdTokenPayload.sub,
+	const { sub: googleId, name } = googleIdTokenPayload;
+	const email = normalizeEmail(googleIdTokenPayload.email);
+
+	let user =
+		(await prisma.user.findUnique({ where: { googleId } })) ??
+		(await prisma.user.findUnique({ where: { email } }));
+
+	if (!user) {
+		// first time with this google account, so register a new patient
+		user = await prisma.user.create({
+			data: {
+				name,
+				email,
+				role: Role.PATIENT,
+				googleId,
+				authProvider: AuthProvider.GOOGLE,
+				emailVerified: true,
+				patient: {
+					create: { name, email },
+				},
+			},
+		});
+	}
+
+	if (user.role !== Role.PATIENT) {
+		throw new Error("Google login is only available for patients");
+	}
+
+	assertUserCanAccess(user);
+
+	if (user.googleId && user.googleId !== googleId) {
+		throw new Error("This email is linked to a different Google account");
+	}
+
+	if (!user.googleId) {
+		// linking to an unverified password account would let whoever
+		// registered it keep access, so the email must be proven first
+		if (!user.emailVerified) {
+			throw new Error(
+				"Email is not verified. Reset your password to verify it, then try again",
+			);
+		}
+
+		user = await prisma.user.update({
+			where: { id: user.id },
+			data: { googleId },
+		});
+	}
+
+	return createAuthTokens(user);
+};
+
+// resolves the same way whether or not the account exists
+const forgotPassword = async (payload: IForgotPasswordPayload) => {
+	if (!isOtpDeliveryAvailable()) {
+		throw new Error("Password reset is not available yet");
+	}
+
+	const email = normalizeEmail(payload.email);
+
+	const isFirstRequest = await redisClient.set(otpCooldownKey(email), "1", {
+		expiration: { type: "EX", value: OTP_COOLDOWN_SECONDS },
+		condition: "NX",
+	});
+
+	if (!isFirstRequest) {
+		throw new Error("Please wait a minute before requesting another OTP");
+	}
+
+	const user = await prisma.user.findUnique({
+		where: { email },
+	});
+
+	// google-only accounts have no password to reset
+	if (!user?.password || user.isDeleted || user.status !== UserStatus.ACTIVE) {
+		return;
+	}
+
+	const otp = crypto.randomInt(100000, 1000000).toString();
+
+	await redisClient.set(otpKey(email), otp, {
+		expiration: { type: "EX", value: OTP_TTL_SECONDS },
+	});
+	await redisClient.del(otpAttemptsKey(email));
+
+	await sendPasswordResetOtp(email, otp);
+};
+
+const resetPassword = async (payload: IResetPasswordPayload) => {
+	const email = normalizeEmail(payload.email);
+	const invalidOtpMessage = "Invalid or expired OTP";
+
+	const storedOtp = await redisClient.get(otpKey(email));
+
+	if (!storedOtp) {
+		throw new Error(invalidOtpMessage);
+	}
+
+	const attempts = await redisClient.incr(otpAttemptsKey(email));
+	await redisClient.expire(otpAttemptsKey(email), OTP_TTL_SECONDS);
+
+	if (Number(attempts) > OTP_MAX_ATTEMPTS) {
+		await redisClient.del(otpKey(email));
+		throw new Error("Too many attempts. Please request a new OTP");
+	}
+
+	if (storedOtp !== payload.otp) {
+		throw new Error(invalidOtpMessage);
+	}
+
+	const user = await prisma.user.findUnique({
+		where: { email },
+	});
+
+	if (!user) {
+		throw new Error(invalidOtpMessage);
+	}
+
+	assertUserCanAccess(user);
+
+	const hashedPassword = await hashPassword(payload.newPassword);
+
+	// deleting first makes the OTP single use, even for parallel requests
+	const consumed = await redisClient.del(otpKey(email));
+
+	if (!consumed) {
+		throw new Error(invalidOtpMessage);
+	}
+
+	await prisma.user.update({
+		where: { id: user.id },
+		data: {
+			password: hashedPassword,
+			needPasswordChange: false,
+			// receiving the OTP proves ownership of the email
+			emailVerified: true,
 		},
 	});
 
-	let user = ifPatientExistWithGoogleAuth;
-
-	if (!ifPatientExistWithGoogleAuth) {
-		const ifPatientExistWithCredentials = await prisma.user.findUnique({
-			where: {
-				email: googleIdTokenPayload.email,
-				role: Role.PATIENT,
-				authProvider: AuthProvider.CREDENTIAL,
-			},
-		});
-
-		if (ifPatientExistWithCredentials) {
-			if (!ifPatientExistWithCredentials.emailVerified) {
-				throw new Error("Email is not verified");
-			}
-
-			if (ifPatientExistWithCredentials.status === UserStatus.BLOCKED) {
-				throw new Error("user is blocked");
-			}
-
-			if (
-				ifPatientExistWithCredentials.isDeleted ||
-				ifPatientExistWithCredentials.status === UserStatus.DELETED
-			) {
-				throw new Error("user is deleted");
-			}
-
-			user = await prisma.user.update({
-				where: {
-					id: ifPatientExistWithCredentials.id,
-				},
-				data: {
-					googleId: googleIdTokenPayload.sub,
-				},
-			});
-		} else {
-			// if google account is not in the database then the user should register
-			user = await prisma.user.create({
-				data: {
-					name: googleIdTokenPayload.name,
-					email: googleIdTokenPayload.email,
-					role: Role.PATIENT,
-					googleId: googleIdTokenPayload.sub,
-					authProvider: AuthProvider.GOOGLE,
-					emailVerified: true,
-					patient: {
-						create: {
-							name: googleIdTokenPayload.name,
-							email: googleIdTokenPayload.email,
-						},
-					},
-				},
-			});
-		}
-	}
-
-	if (!user) {
-		throw new Error("User not found");
-	}
-
-	if (user.status === UserStatus.BLOCKED) {
-		throw new Error("user is blocked");
-	}
-
-	if (user.isDeleted || user.status === UserStatus.DELETED) {
-		throw new Error("user is deleted");
-	}
-
-	const jwtPayload = {
-		userId: user.id,
-		name: user.name,
-		email: user.email,
-		role: user.role,
-	};
-
-	const accessToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_access_secret,
-		config.jwt_access_expires_in as SignOptions,
+	await redisClient.set(
+		passwordChangedKey(user.id),
+		Math.floor(Date.now() / 1000).toString(),
 	);
-
-	const refreshToken = jwtUtils.createToken(
-		jwtPayload,
-		config.jwt_refresh_secret,
-		config.jwt_refresh_expires_in as SignOptions,
-	);
-
-	return {
-		accessToken,
-		refreshToken,
-	};
+	await redisClient.del(otpAttemptsKey(email));
 };
-
-const forgotPassword = async (payload: IForgotPasswordPayload) => {
-
-	const { email } = payload
-
-	const isUserExist = await prisma.user.findUnique({
-		where: {
-			email
-		}
-	})
-
-	if (!isUserExist) {
-		throw new Error(" user does not exist ")
-	}
-
-	if (isUserExist.status === "BLOCKED") {
-		throw new Error(" user is blocked ")
-	}
-
-	if (isUserExist.isDeleted || isUserExist.status === "DELETED") {
-		throw new Error("user is Deleted  ")
-	}
-
-	// if (isUserExist.authProvider !== "CREDENTIAL") {
-	// 	throw new Error (" user has account with google ")
-	// }
-
-	if (isUserExist.googleId && isUserExist.authProvider === "GOOGLE") {
-		throw new Error(" user has account with google ")
-	}
-
-
-
-}
-
-
-const resetPassword = (payload: IResetPasswordPayload) => {
-
-}
-
-
-
-
-
-
-
-
 
 export const AuthService = {
 	registerPatient,
@@ -402,5 +386,5 @@ export const AuthService = {
 	refreshToken,
 	googleLogin,
 	forgotPassword,
-	resetPassword
+	resetPassword,
 };
