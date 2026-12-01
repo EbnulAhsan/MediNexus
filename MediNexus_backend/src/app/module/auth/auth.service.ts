@@ -9,10 +9,11 @@ import {
 } from "../../../generated/prisma/enums";
 import config from "../../config";
 import { googleClient } from "../../lib/googleAuth";
+import { transporter } from "../../lib/nodemailer";
 import { prisma } from "../../lib/prisma";
 import { redisClient } from "../../lib/redis";
 import { jwtUtils } from "../../utils/jwt";
-import { isOtpDeliveryAvailable, sendPasswordResetOtp } from "../../utils/otp";
+import { isOtpDeliveryAvailable } from "../../utils/otp";
 import type {
 	IForgotPasswordPayload,
 	IGoogleLoginPayload,
@@ -318,7 +319,17 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 	});
 	await redisClient.del(otpAttemptsKey(email));
 
-	await sendPasswordResetOtp(email, otp);
+	try {
+		await transporter.sendMail({
+			from: config.email_sender,
+			to: user.email,
+			subject: "Your password reset OTP",
+			text: `Your password reset OTP is ${otp}. It expires in 5 minutes. If you did not request this, you can ignore this email.`,
+		});
+	} catch (error) {
+		// not rethrown, so the response doesn't reveal which emails are registered
+		console.error("Failed to send password reset OTP", error);
+	}
 };
 
 const resetPassword = async (payload: IResetPasswordPayload) => {
