@@ -22,6 +22,8 @@ import type {
 	IRequestUser,
 	IResetPasswordPayload,
 } from "./auth.interface";
+import ejs from "ejs"
+import path from "path"
 
 const OTP_TTL_SECONDS = 5 * 60;
 const OTP_COOLDOWN_SECONDS = 60;
@@ -319,12 +321,22 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 	});
 	await redisClient.del(otpAttemptsKey(email));
 
+	const templatePath = path.join(process.cwd(), "src/app/templates/forgot-password.ejs");
+
+	const html = await ejs.renderFile(templatePath, {
+		otp
+	})
+
 	try {
 		await transporter.sendMail({
 			from: config.email_sender,
 			to: user.email,
 			subject: "Your password reset OTP",
-			text: `Your password reset OTP is ${otp}. It expires in 5 minutes. If you did not request this, you can ignore this email.`,
+			// text: `Your password reset OTP is ${otp}. It expires in 5 minutes. If you did not request this, you can ignore this email.`,
+
+			// html: `<h1> Your password reset OTP is ${otp} </h1>`
+
+			html
 		});
 	} catch (error) {
 		// not rethrown, so the response doesn't reveal which emails are registered
@@ -388,6 +400,29 @@ const resetPassword = async (payload: IResetPasswordPayload) => {
 		Math.floor(Date.now() / 1000).toString(),
 	);
 	await redisClient.del(otpAttemptsKey(email));
+
+	try {
+		const templatePath = path.join(process.cwd(), "src/app/templates/password-changed.ejs");
+
+		const html = await ejs.renderFile(templatePath, {
+			name: user.name,
+			changedAt: new Date().toLocaleString("en-US", {
+				timeZone: "Asia/Dhaka",
+				dateStyle: "medium",
+				timeStyle: "short",
+			}),
+		});
+
+		await transporter.sendMail({
+			from: config.email_sender,
+			to: user.email,
+			subject: "Your password has been changed",
+			html,
+		});
+	} catch (error) {
+		// the password is already changed, so a mail failure must not fail the request
+		console.error("Failed to send password changed email", error);
+	}
 };
 
 export const AuthService = {
