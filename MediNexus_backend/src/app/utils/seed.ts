@@ -24,7 +24,7 @@ export const seedSuperAdmin = async () => {
             throw new Error("Super Admin Name , Email, Password Missing In Env File!!!")
         }
 
-        const hashedPassword = await bcrypt.hash(password, Number(config.bcrypt_salt_rounds))
+        const hashedPassword = await bcrypt.hash(password, config.bcrypt_salt_rounds)
 
         const superAdmin = await prisma.user.create({
             data: {
@@ -72,7 +72,7 @@ export const seedTesterAdmin = async () => {
             throw new Error("Tester Admin Name , Email, Password Missing In Env File!!!")
         }
 
-        const hashedPassword = await bcrypt.hash(password, Number(config.bcrypt_salt_rounds))
+        const hashedPassword = await bcrypt.hash(password, config.bcrypt_salt_rounds)
 
         const testerAdmin = await prisma.user.create({
             data: {
@@ -121,7 +121,7 @@ export const seedTesterDoctor = async () => {
             throw new Error("Tester Doctor Name , Email, Password Missing In Env File!!!")
         }
 
-        const hashedPassword = await bcrypt.hash(password, Number(config.bcrypt_salt_rounds))
+        const hashedPassword = await bcrypt.hash(password, config.bcrypt_salt_rounds)
 
         const testerDoctor = await prisma.user.create({
             data: {

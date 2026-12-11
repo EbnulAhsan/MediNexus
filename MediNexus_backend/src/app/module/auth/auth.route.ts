@@ -14,6 +14,12 @@ router.post(
 );
 
 router.post(
+	"/verify-email",
+	validateRequest(UserValidation.VerifyEmailZodSchema),
+	AuthController.verifyEmail,
+);
+
+router.post(
 	"/login",
 	validateRequest(UserValidation.LoginZodSchema),
 	AuthController.loginUser,

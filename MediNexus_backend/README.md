@@ -90,11 +90,10 @@ curl http://localhost:5000/
 | `JWT_REFRESH_SECRET`       | Signing key for refresh tokens                                     |
 | `JWT_ACCESS_EXPIRES_IN`    | Access token lifetime (e.g. `15m`, `1d`)                            |
 | `JWT_REFRESH_EXPIRES_IN`   | Refresh token lifetime                                              |
-| `BCRYPT_SALT_ROUNDS`       | Read into config but not wired up yet — password hashing currently uses a hardcoded value (see below) |
-| `BACKEND_URL`              | Read into config but not used anywhere yet                          |
+| `BCRYPT_SALT_ROUNDS`       | bcrypt cost factor (default 10) |
 | `FRONTEND_URL`             | Added to the CORS allowlist                                        |
 
-There's no validation on startup: if a variable is missing, `config` simply holds `undefined` for it, and the app boots anyway. The first sign of trouble is usually a runtime error the moment that value is actually used — for `JWT_ACCESS_SECRET`, that means the very first login or registration.
+The server refuses to start if the database URL, JWT settings, Redis host/port or SMTP credentials are missing.
 
 Before deploying anywhere, replace the JWT secrets — the ones in `.env.example` are placeholders anyone can guess:
 
@@ -147,10 +146,16 @@ Base URL: `http://localhost:5000`
 | Method | Path                          | Auth required | Body                         |
 | ------ | ----------------------------- | ------------- | ----------------------------- |
 | `GET`  | `/`                            | –             | health check                  |
-| `POST` | `/api/v1/auth/register`        | –             | `name`, `email`, `password`   |
+| `POST` | `/api/v1/auth/register`        | –             | `name`, `email`, `password`, `patient.contactNumber?` |
+| `POST` | `/api/v1/auth/verify-email`    | –             | `email`, `otp`                |
 | `POST` | `/api/v1/auth/login`           | –             | `email`, `password`           |
+| `POST` | `/api/v1/auth/google`          | –             | `idToken`                     |
 | `GET`  | `/api/v1/auth/me`              | yes           | –                              |
 | `POST` | `/api/v1/auth/refresh-token`   | –             | reads the `refreshToken` cookie |
+| `POST` | `/api/v1/auth/forgot-password` | –             | `email`                       |
+| `POST` | `/api/v1/auth/reset-password`  | –             | `email`, `otp`, `newPassword` |
+
+Registration takes two steps. `register` only emails a 6-digit OTP and keeps the pending details in Redis for 5 minutes. `verify-email` creates the account and returns the tokens. OTP requests are limited to one per minute, and an OTP is discarded after 5 wrong attempts.
 
 Every response from `sendResponse` (i.e. everything except the root route) has this shape:
 
@@ -158,20 +163,9 @@ Every response from `sendResponse` (i.e. everything except the root route) has t
 { "success": true, "statusCode": 200, "message": "...", "data": {} }
 ```
 
-### Tokens: use the response body, not the cookies
+### Tokens
 
-`register` and `login` return `accessToken` and `refreshToken` two ways: in the JSON body, and as cookies. **Use the JSON body.** The cookies are set with `sameSite: "none"` but `secure: false` — that combination is invalid under the cookie spec, and modern browsers silently drop the cookie rather than send it. Grab `data.accessToken` from the response and send it yourself:
-
-```bash
-curl -X POST http://localhost:5000/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Test Patient","email":"patient@example.com","password":"password123"}'
-
-curl http://localhost:5000/api/v1/auth/me \
-  -H "Authorization: Bearer <accessToken from the response above>"
-```
-
-`Authorization` accepts either `Bearer <token>` or the raw token with no prefix.
+`verify-email`, `login` and `google` return `accessToken` and `refreshToken` both in the JSON body and as `httpOnly` cookies. `Authorization` accepts either `Bearer <token>` or the raw token. A password reset invalidates tokens issued before it.
 
 ## Roles and authentication
 
@@ -183,22 +177,18 @@ Four roles exist in the schema — `SUPER_ADMIN`, `ADMIN`, `DOCTOR`, `PATIENT` �
 router.get('/me', auth(Role.ADMIN, Role.DOCTOR, Role.PATIENT, Role.SUPER_ADMIN), AuthController.getMe)
 ```
 
-What it actually does, in order:
+What it does, in order:
 
 1. Reads the token from the `accessToken` cookie, falling back to the `Authorization` header.
 2. Verifies the JWT signature.
-3. Checks the role **from the token payload** against the roles the route allows.
-4. Looks the user up in the database by matching `id`, `email`, `name`, *and* `role` all at once — if any of those four have changed since the token was issued, the lookup fails and the request is rejected, even though the account still exists.
-5. Rejects the request only if the user's `status` is exactly `BLOCKED`. It does **not** check `isDeleted` or a `DELETED` status, so a soft-deleted account can still authenticate as long as `status` wasn't also set to `BLOCKED`.
+3. Looks the user up by `id` and rejects blocked or deleted accounts.
+4. Rejects tokens issued before the last password reset.
+5. Checks the user's current role in the database against the roles the route allows.
 
 ## Known limitations
 
-Worth knowing before you spend time debugging what looks like your own mistake:
-
-- **Every error comes back as HTTP 500.** `globalErrorHandler` works out the "correct" status code internally but always sends the response with `500`, regardless. Read the `message` field, not the status code, to see what actually went wrong.
-- **No request validation.** Nothing checks that `email` looks like an email or that `password` meets any length requirement — Postgres and Prisma are the only things that will reject bad input, and usually not with a helpful message.
-- **`BCRYPT_SALT_ROUNDS` isn't used.** Password hashing in `auth.service.ts` calls `bcrypt.hash(password, 8)` with a hardcoded cost factor; the environment variable is read into `config` but nothing references it yet.
 - **No tests.** `npm test` is a placeholder.
+- **Welcome emails are not sent yet.**
 
 ## Extending this starter
 
@@ -240,7 +230,7 @@ npx prisma studio       # browser GUI for your data, at http://localhost:5555
 
 ### A note on `npm run build`
 
-`npm run build` is useful for catching type errors, but its output isn't directly runnable with `node`. The codebase uses extensionless relative imports (`from './app'`), which `tsx` resolves fine but Node's native ESM loader doesn't — running `node dist/src/server.js` fails with `ERR_UNSUPPORTED_DIR_IMPORT`. That's why `npm run start` runs the TypeScript source through `tsx` rather than executing `dist/`.
+`npm run build` is useful for catching type errors, but its output isn't directly runnable with `node` because the code uses extensionless imports. That is why `npm run start` runs the TypeScript source through `tsx`.
 
 ## Troubleshooting
 

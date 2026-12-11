@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import type { TokenPayload } from "google-auth-library";
+import httpStatus from "http-status";
 import type { JwtPayload, SignOptions } from "jsonwebtoken";
 import {
 	AuthProvider,
@@ -9,11 +10,15 @@ import {
 } from "../../../generated/prisma/enums";
 import config from "../../config";
 import { googleClient } from "../../lib/googleAuth";
-import { transporter } from "../../lib/nodemailer";
 import { prisma } from "../../lib/prisma";
 import { redisClient } from "../../lib/redis";
+import { AppError } from "../../utils/AppError";
 import { jwtUtils } from "../../utils/jwt";
-import { isOtpDeliveryAvailable } from "../../utils/otp";
+import { sendTemplateMail } from "../../utils/mail";
+import {
+	isIssuedBeforePasswordChange,
+	markPasswordChanged,
+} from "../../utils/session";
 import type {
 	IForgotPasswordPayload,
 	IGoogleLoginPayload,
@@ -21,9 +26,8 @@ import type {
 	IRegisterPatientPayload,
 	IRequestUser,
 	IResetPasswordPayload,
+	IVerifyEmailPayload,
 } from "./auth.interface";
-import ejs from "ejs"
-import path from "path"
 
 const OTP_TTL_SECONDS = 5 * 60;
 const OTP_COOLDOWN_SECONDS = 60;
@@ -32,23 +36,100 @@ const OTP_MAX_ATTEMPTS = 5;
 const otpKey = (email: string) => `forgot-password-otp:${email}`;
 const otpAttemptsKey = (email: string) => `forgot-password-attempts:${email}`;
 const otpCooldownKey = (email: string) => `forgot-password-cooldown:${email}`;
-const passwordChangedKey = (userId: string) => `password-changed-at:${userId}`;
+
+const registrationOtpKey = (email: string) =>
+	`patient-registration-otp:${email}`;
+const registrationDataKey = (email: string) =>
+	`patient-registration-data:${email}`;
+const registrationAttemptsKey = (email: string) =>
+	`patient-registration-attempts:${email}`;
+const registrationCooldownKey = (email: string) =>
+	`patient-registration-cooldown:${email}`;
+
+// what is kept in redis until the email is verified
+interface IPendingPatient {
+	name: string;
+	email: string;
+	passwordHash: string;
+	contactNumber?: string;
+}
 
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
 
 const hashPassword = (password: string) =>
-	bcrypt.hash(password, Number(config.bcrypt_salt_rounds) || 10);
+	bcrypt.hash(password, config.bcrypt_salt_rounds);
+
+const generateOtp = () => crypto.randomInt(100000, 1000000).toString();
+
+const invalidOtpError = () =>
+	new AppError(httpStatus.BAD_REQUEST, "Invalid or expired OTP");
+
+const startCooldown = async (key: string) => {
+	const isFirstRequest = await redisClient.set(key, "1", {
+		expiration: { type: "EX", value: OTP_COOLDOWN_SECONDS },
+		condition: "NX",
+	});
+
+	if (!isFirstRequest) {
+		throw new AppError(
+			httpStatus.TOO_MANY_REQUESTS,
+			"Please wait a minute before requesting another OTP",
+		);
+	}
+};
+
+const storeOtp = async (key: string, attemptsKey: string, otp: string) => {
+	await redisClient.set(key, otp, {
+		expiration: { type: "EX", value: OTP_TTL_SECONDS },
+	});
+	await redisClient.del(attemptsKey);
+};
+
+// throws unless the OTP matches; the caller still has to consume it
+const assertOtpMatches = async (
+	key: string,
+	attemptsKey: string,
+	otp: string,
+) => {
+	const storedOtp = await redisClient.get(key);
+
+	if (!storedOtp) {
+		throw invalidOtpError();
+	}
+
+	const attempts = await redisClient.incr(attemptsKey);
+	await redisClient.expire(attemptsKey, OTP_TTL_SECONDS);
+
+	if (Number(attempts) > OTP_MAX_ATTEMPTS) {
+		await redisClient.del(key);
+		throw new AppError(
+			httpStatus.TOO_MANY_REQUESTS,
+			"Too many attempts. Please request a new OTP",
+		);
+	}
+
+	if (storedOtp !== otp) {
+		throw invalidOtpError();
+	}
+};
+
+// deleting makes the OTP single use, even for parallel requests
+const consumeOtp = async (key: string) => {
+	if (!(await redisClient.del(key))) {
+		throw invalidOtpError();
+	}
+};
 
 const assertUserCanAccess = (user: {
 	status: UserStatus;
 	isDeleted: boolean;
 }) => {
 	if (user.status === UserStatus.BLOCKED) {
-		throw new Error("User is blocked");
+		throw new AppError(httpStatus.FORBIDDEN, "User is blocked");
 	}
 
 	if (user.isDeleted || user.status === UserStatus.DELETED) {
-		throw new Error("User is deleted");
+		throw new AppError(httpStatus.FORBIDDEN, "User is deleted");
 	}
 };
 
@@ -80,40 +161,119 @@ const createAuthTokens = (user: {
 	return { accessToken, refreshToken };
 };
 
+const assertEmailNotRegistered = async (email: string) => {
+	const existingUser = await prisma.user.findUnique({
+		where: { email },
+	});
+
+	if (existingUser) {
+		throw new AppError(
+			httpStatus.CONFLICT,
+			"User with this email already exists",
+		);
+	}
+};
+
+// step 1: nothing is written to the database until the email is verified
 const registerPatient = async (payload: IRegisterPatientPayload) => {
 	// the request body is validated with zod in the route
 	const { name, password } = payload;
 	const email = normalizeEmail(payload.email);
 
-	const isUserExists = await prisma.user.findUnique({
-		where: { email },
-	});
+	await assertEmailNotRegistered(email);
+	await startCooldown(registrationCooldownKey(email));
 
-	if (isUserExists) {
-		throw new Error("User with this email already exists");
+	const pendingPatient: IPendingPatient = {
+		name,
+		email,
+		passwordHash: await hashPassword(password),
+		contactNumber: payload.patient?.contactNumber,
+	};
+	const otp = generateOtp();
+
+	await redisClient.set(
+		registrationDataKey(email),
+		JSON.stringify(pendingPatient),
+		{ expiration: { type: "EX", value: OTP_TTL_SECONDS } },
+	);
+	await storeOtp(
+		registrationOtpKey(email),
+		registrationAttemptsKey(email),
+		otp,
+	);
+
+	try {
+		await sendTemplateMail(
+			email,
+			"Verify your MediNexus email",
+			"registration-user-otp",
+			{ name, email, otp, expiresInMinutes: OTP_TTL_SECONDS / 60 },
+		);
+	} catch (error) {
+		console.error("Failed to send registration OTP", error);
+		// the user got nothing, so let them retry straight away
+		await redisClient.del(registrationCooldownKey(email));
+
+		throw new AppError(
+			httpStatus.BAD_GATEWAY,
+			"Could not send the verification email. Please try again",
+		);
 	}
 
-	const hashedPassword = await hashPassword(password);
+	return { email, expiresInSeconds: OTP_TTL_SECONDS };
+};
+
+// step 2: the OTP proves ownership of the email, so the account is created
+const verifyEmail = async (payload: IVerifyEmailPayload) => {
+	const email = normalizeEmail(payload.email);
+
+	await assertOtpMatches(
+		registrationOtpKey(email),
+		registrationAttemptsKey(email),
+		payload.otp,
+	);
+
+	const storedData = await redisClient.get(registrationDataKey(email));
+
+	if (!storedData) {
+		throw new AppError(
+			httpStatus.BAD_REQUEST,
+			"Registration expired. Please register again",
+		);
+	}
+
+	await consumeOtp(registrationOtpKey(email));
+
+	const pendingPatient = JSON.parse(String(storedData)) as IPendingPatient;
+
+	// a google login may have created the account in the meantime
+	await assertEmailNotRegistered(email);
 
 	const createdUser = await prisma.user.create({
 		data: {
-			name,
+			name: pendingPatient.name,
 			email,
-			password: hashedPassword,
+			password: pendingPatient.passwordHash,
 			role: Role.PATIENT,
 			status: UserStatus.ACTIVE,
-			emailVerified: false,
+			emailVerified: true,
 			patient: {
 				create: {
-					name,
+					name: pendingPatient.name,
 					email,
-					contactNumber: payload.patient?.contactNumber,
+					contactNumber: pendingPatient.contactNumber,
 				},
 			},
 		},
 		omit: { password: true },
 		include: { patient: true },
 	});
+
+	await redisClient.del([
+		registrationDataKey(email),
+		registrationAttemptsKey(email),
+		registrationCooldownKey(email),
+	]);
 
 	const { patient, ...user } = createdUser;
 
@@ -134,7 +294,7 @@ const loginUser = async (payload: ILoginUserPayload) => {
 
 	// same message for every credential failure, so accounts can't be probed
 	if (!user?.password || !(await bcrypt.compare(password, user.password))) {
-		throw new Error("Invalid email or password");
+		throw new AppError(httpStatus.UNAUTHORIZED, "Invalid email or password");
 	}
 
 	assertUserCanAccess(user);
@@ -156,7 +316,7 @@ const getMe = async (user: IRequestUser) => {
 	});
 
 	if (!isUserExists) {
-		throw new Error("User not found");
+		throw new AppError(httpStatus.NOT_FOUND, "User not found");
 	}
 
 	assertUserCanAccess(isUserExists);
@@ -171,11 +331,7 @@ const refreshToken = async (token: string) => {
 	);
 
 	if (!verifiedRefreshToken.success || !verifiedRefreshToken.data) {
-		throw new Error(
-			config.node_env === "development"
-				? verifiedRefreshToken.error
-				: "Invalid refresh token",
-		);
+		throw new AppError(httpStatus.UNAUTHORIZED, "Invalid refresh token");
 	}
 
 	const data = verifiedRefreshToken.data as JwtPayload;
@@ -185,14 +341,17 @@ const refreshToken = async (token: string) => {
 	});
 
 	if (!user || user.isDeleted || user.status !== UserStatus.ACTIVE) {
-		throw new Error("User is inactive or not found");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"User is inactive or not found",
+		);
 	}
 
-	// refresh tokens issued before a password reset are no longer accepted
-	const passwordChangedAt = await redisClient.get(passwordChangedKey(user.id));
-
-	if (passwordChangedAt && (data.iat ?? 0) < Number(passwordChangedAt)) {
-		throw new Error("Session expired. Please log in again");
+	if (await isIssuedBeforePasswordChange(user.id, data.iat)) {
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"Session expired. Please log in again",
+		);
 	}
 
 	return createAuthTokens(user);
@@ -202,7 +361,10 @@ const refreshToken = async (token: string) => {
 const googleLogin = async (payload: IGoogleLoginPayload) => {
 	// without a client id the token audience would not be checked
 	if (!config.google_client_id) {
-		throw new Error("Google login is not configured");
+		throw new AppError(
+			httpStatus.SERVICE_UNAVAILABLE,
+			"Google login is not configured",
+		);
 	}
 
 	let googleIdTokenPayload: TokenPayload | undefined;
@@ -216,24 +378,25 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 		googleIdTokenPayload = ticket.getPayload();
 	} catch (error) {
 		console.log("Google ID Token Verification Failed", error);
-
-		throw new Error("Invalid or Expired Google Id Token");
 	}
 
 	if (!googleIdTokenPayload) {
-		throw new Error("Invalid or Expired Google Id Token");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"Invalid or Expired Google Id Token",
+		);
 	}
 
 	if (!googleIdTokenPayload.email) {
-		throw new Error("Google Email not found");
+		throw new AppError(httpStatus.BAD_REQUEST, "Google Email not found");
 	}
 
 	if (!googleIdTokenPayload.email_verified) {
-		throw new Error("Google email is not verified");
+		throw new AppError(httpStatus.FORBIDDEN, "Google email is not verified");
 	}
 
 	if (!googleIdTokenPayload.name) {
-		throw new Error("Google user name not found");
+		throw new AppError(httpStatus.BAD_REQUEST, "Google user name not found");
 	}
 
 	const { sub: googleId, name } = googleIdTokenPayload;
@@ -261,20 +424,27 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 	}
 
 	if (user.role !== Role.PATIENT) {
-		throw new Error("Google login is only available for patients");
+		throw new AppError(
+			httpStatus.FORBIDDEN,
+			"Google login is only available for patients",
+		);
 	}
 
 	assertUserCanAccess(user);
 
 	if (user.googleId && user.googleId !== googleId) {
-		throw new Error("This email is linked to a different Google account");
+		throw new AppError(
+			httpStatus.CONFLICT,
+			"This email is linked to a different Google account",
+		);
 	}
 
 	if (!user.googleId) {
 		// linking to an unverified password account would let whoever
 		// registered it keep access, so the email must be proven first
 		if (!user.emailVerified) {
-			throw new Error(
+			throw new AppError(
+				httpStatus.FORBIDDEN,
 				"Email is not verified. Reset your password to verify it, then try again",
 			);
 		}
@@ -290,20 +460,9 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 
 // resolves the same way whether or not the account exists
 const forgotPassword = async (payload: IForgotPasswordPayload) => {
-	if (!isOtpDeliveryAvailable()) {
-		throw new Error("Password reset is not available yet");
-	}
-
 	const email = normalizeEmail(payload.email);
 
-	const isFirstRequest = await redisClient.set(otpCooldownKey(email), "1", {
-		expiration: { type: "EX", value: OTP_COOLDOWN_SECONDS },
-		condition: "NX",
-	});
-
-	if (!isFirstRequest) {
-		throw new Error("Please wait a minute before requesting another OTP");
-	}
+	await startCooldown(otpCooldownKey(email));
 
 	const user = await prisma.user.findUnique({
 		where: { email },
@@ -314,30 +473,17 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 		return;
 	}
 
-	const otp = crypto.randomInt(100000, 1000000).toString();
+	const otp = generateOtp();
 
-	await redisClient.set(otpKey(email), otp, {
-		expiration: { type: "EX", value: OTP_TTL_SECONDS },
-	});
-	await redisClient.del(otpAttemptsKey(email));
-
-	const templatePath = path.join(process.cwd(), "src/app/templates/forgot-password.ejs");
-
-	const html = await ejs.renderFile(templatePath, {
-		otp
-	})
+	await storeOtp(otpKey(email), otpAttemptsKey(email), otp);
 
 	try {
-		await transporter.sendMail({
-			from: config.email_sender,
-			to: user.email,
-			subject: "Your password reset OTP",
-			// text: `Your password reset OTP is ${otp}. It expires in 5 minutes. If you did not request this, you can ignore this email.`,
-
-			// html: `<h1> Your password reset OTP is ${otp} </h1>`
-
-			html
-		});
+		await sendTemplateMail(
+			user.email,
+			"Your password reset OTP",
+			"forgot-password",
+			{ otp },
+		);
 	} catch (error) {
 		// not rethrown, so the response doesn't reveal which emails are registered
 		console.error("Failed to send password reset OTP", error);
@@ -346,44 +492,22 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 
 const resetPassword = async (payload: IResetPasswordPayload) => {
 	const email = normalizeEmail(payload.email);
-	const invalidOtpMessage = "Invalid or expired OTP";
 
-	const storedOtp = await redisClient.get(otpKey(email));
-
-	if (!storedOtp) {
-		throw new Error(invalidOtpMessage);
-	}
-
-	const attempts = await redisClient.incr(otpAttemptsKey(email));
-	await redisClient.expire(otpAttemptsKey(email), OTP_TTL_SECONDS);
-
-	if (Number(attempts) > OTP_MAX_ATTEMPTS) {
-		await redisClient.del(otpKey(email));
-		throw new Error("Too many attempts. Please request a new OTP");
-	}
-
-	if (storedOtp !== payload.otp) {
-		throw new Error(invalidOtpMessage);
-	}
+	await assertOtpMatches(otpKey(email), otpAttemptsKey(email), payload.otp);
 
 	const user = await prisma.user.findUnique({
 		where: { email },
 	});
 
 	if (!user) {
-		throw new Error(invalidOtpMessage);
+		throw invalidOtpError();
 	}
 
 	assertUserCanAccess(user);
 
 	const hashedPassword = await hashPassword(payload.newPassword);
 
-	// deleting first makes the OTP single use, even for parallel requests
-	const consumed = await redisClient.del(otpKey(email));
-
-	if (!consumed) {
-		throw new Error(invalidOtpMessage);
-	}
+	await consumeOtp(otpKey(email));
 
 	await prisma.user.update({
 		where: { id: user.id },
@@ -395,30 +519,23 @@ const resetPassword = async (payload: IResetPasswordPayload) => {
 		},
 	});
 
-	await redisClient.set(
-		passwordChangedKey(user.id),
-		Math.floor(Date.now() / 1000).toString(),
-	);
+	await markPasswordChanged(user.id);
 	await redisClient.del(otpAttemptsKey(email));
 
 	try {
-		const templatePath = path.join(process.cwd(), "src/app/templates/password-changed.ejs");
-
-		const html = await ejs.renderFile(templatePath, {
-			name: user.name,
-			changedAt: new Date().toLocaleString("en-US", {
-				timeZone: "Asia/Dhaka",
-				dateStyle: "medium",
-				timeStyle: "short",
-			}),
-		});
-
-		await transporter.sendMail({
-			from: config.email_sender,
-			to: user.email,
-			subject: "Your password has been changed",
-			html,
-		});
+		await sendTemplateMail(
+			user.email,
+			"Your password has been changed",
+			"password-changed",
+			{
+				name: user.name,
+				changedAt: new Date().toLocaleString("en-US", {
+					timeZone: "Asia/Dhaka",
+					dateStyle: "medium",
+					timeStyle: "short",
+				}),
+			},
+		);
 	} catch (error) {
 		// the password is already changed, so a mail failure must not fail the request
 		console.error("Failed to send password changed email", error);
@@ -427,6 +544,7 @@ const resetPassword = async (payload: IResetPasswordPayload) => {
 
 export const AuthService = {
 	registerPatient,
+	verifyEmail,
 	loginUser,
 	getMe,
 	refreshToken,

@@ -1,41 +1,23 @@
-// auth middleware ----
+// request body validation ----
+import type { NextFunction, Request, Response } from "express";
+import httpStatus from "http-status";
+import type z from "zod";
+import { AppError } from "../utils/AppError";
+import { catchAsync } from "../utils/catchAsync";
 
-import z from "zod"
-import { catchAsync } from "../utils/catchAsync"
-import { Request, Response, NextFunction } from "express"
+export const validateRequest = (zodSchema: z.ZodObject) => {
+	return catchAsync((req: Request, _res: Response, next: NextFunction) => {
+		const result = zodSchema.safeParse(req.body ?? {});
 
+		if (!result.success) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				result.error.issues[0].message,
+			);
+		}
 
+		req.body = result.data;
 
-
-export const validateRequest = (zodschema: z.ZodObject) => {
-    return catchAsync(
-        (req: Request, _res: Response, next: NextFunction) => {
-
-
-
-            const payload = req.body ?? {}
-
-            const result = zodschema.safeParse(payload)
-
-            if (!result.success) {
-                console.log(result.error)
-                console.log(result.error.issues)
-
-                throw new Error(result.error.issues[0].message)
-            }
-
-            req.body = result.data
-
-
-            next()
-
-
-
-
-
-        }
-
-
-    )
-
-}
+		next();
+	});
+};

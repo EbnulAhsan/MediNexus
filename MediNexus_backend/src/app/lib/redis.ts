@@ -12,3 +12,8 @@ export const redisClient = createClient({
         port: Number(config.redis_port)
     }
 });
+
+// without a listener, a dropped connection crashes the whole process
+redisClient.on("error", (error) => {
+    console.error("Redis error:", error);
+});
